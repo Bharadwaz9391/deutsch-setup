@@ -21,7 +21,9 @@ export type Cue = { id: string; start: number };
 export type LessonAudio = { src: string; duration: number; bytes: number; cues: Cue[] };
 type VoiceEntry = { voices: Record<string, string>; lessons: Record<string, LessonAudio> };
 export type AudioManifest = {
-  engine?: "google" | "windows";
+  engine?: "google" | "gemini" | "sarvam" | "local" | "windows";
+  /** Voice credit line shown under the lessons (required by some voice providers) */
+  credits?: string;
   voices?: Partial<Record<"female" | "male", VoiceEntry>>;
 };
 

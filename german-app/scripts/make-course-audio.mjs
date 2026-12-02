@@ -7,7 +7,13 @@
 //   npm run course:audio -- --voice both          # female (default), male, or both
 //   npm run course:audio -- --engine windows      # free placeholder voices (Windows only, robotic — testing only)
 //
-// Engines (picked automatically: google key, then local voices if set up, then gemini key, then windows)
+// Engines (picked automatically: google key, sarvam key, local voices if set up, gemini key, windows)
+//   sarvam  : Sarvam AI "Bulbul" — natural Indian voices for the Telugu teacher (SARVAM_API_KEY from
+//             https://indus.sarvam.ai/key-management). German phrases use the local Piper voice.
+//             Optional: SARVAM_TTS_MODEL (default bulbul:v4-flash), SARVAM_TTS_SPEAKER.
+//   German voice: with ELEVENLABS_API_KEY set (https://elevenlabs.io/app/api/api-keys), the
+//             German words/sentences use an ElevenLabs voice (model eleven_flash_v2_5; free plan
+//             is enough for the course). Optional: ELEVENLABS_VOICE_ID. Otherwise: local Piper.
 //   local   : free, offline voices on this computer — Telugu: Meta MMS-TTS, German: Piper
 //             "thorsten-high". No account, no limits. One-time setup: see scripts/tts_local.py.
 //   gemini  : Gemini API text-to-speech (free tier, no card): GEMINI_API_KEY from
@@ -55,11 +61,24 @@ const arg = (name) => {
 const LOCAL_PYTHON = join(ROOT, ".venv-tts", "Scripts", "python.exe");
 const engine =
   arg("engine") ??
-  (process.env.GOOGLE_TTS_API_KEY ? "google" : existsSync(LOCAL_PYTHON) ? "local" : process.env.GEMINI_API_KEY ? "gemini" : "windows");
+  (process.env.GOOGLE_TTS_API_KEY
+    ? "google"
+    : process.env.SARVAM_API_KEY
+      ? "sarvam"
+      : existsSync(LOCAL_PYTHON)
+        ? "local"
+        : process.env.GEMINI_API_KEY
+          ? "gemini"
+          : "windows");
 const voiceArg = arg("voice") ?? "female";
 const genders = voiceArg === "both" ? ["female", "male"] : [voiceArg];
 const only = arg("only")?.split(",").map((s) => s.trim());
-if (!["google", "local", "gemini", "windows"].includes(engine)) fail(`Unknown --engine ${engine} (use google, local, gemini or windows)`);
+if (!["google", "sarvam", "local", "gemini", "windows"].includes(engine))
+  fail(`Unknown --engine ${engine} (use google, sarvam, local, gemini or windows)`);
+if (engine === "sarvam" && !process.env.SARVAM_API_KEY) fail("SARVAM_API_KEY is not set (put it in .env.local).");
+const GERMAN_ENGINE = engine === "sarvam" && process.env.ELEVENLABS_API_KEY ? "elevenlabs" : null;
+if (engine === "sarvam" && !GERMAN_ENGINE && !existsSync(LOCAL_PYTHON))
+  fail("Sarvam needs a German voice: set ELEVENLABS_API_KEY or set up the local voice (scripts/tts_local.py).");
 if (engine === "local" && !existsSync(LOCAL_PYTHON)) fail("Local voices are not set up — see scripts/tts_local.py.");
 if (!genders.every((g) => g === "female" || g === "male")) fail(`Unknown --voice ${voiceArg}`);
 if (engine === "google" && !process.env.GOOGLE_TTS_API_KEY) fail("GOOGLE_TTS_API_KEY is not set (put it in .env.local).");
@@ -115,13 +134,14 @@ function lessonScript(module, lessonIndex, lesson) {
     }
     const text = engine === "windows" ? tri.teLatn : tri.te;
     for (const p of parts(text)) {
-      const spoken = engine === "local" && p.lang === "te" ? speakableTelugu(p.text) : p.text;
+      const spoken = (engine === "local" || engine === "sarvam") && p.lang === "te" ? speakableTelugu(p.text) : p.text;
       steps.push({ type: "say", lang: p.lang, text: spoken, rate: p.lang === "de" ? "de" : "te" });
       pause(0.25);
     }
   };
   // Gemini: one German recording per phrase, reused for the slow and the repeat parts.
-  const german = (text, rate) => steps.push({ type: "say", lang: "de", text, rate: engine === "gemini" ? "de" : rate });
+  const german = (text, rate) =>
+    steps.push({ type: "say", lang: "de", text, rate: engine === "gemini" || GERMAN_ENGINE ? "de" : rate });
   const meta = A1_SYLLABUS.find((m) => m.id === module.id);
   const syl = meta.lessons[lessonIndex];
 
@@ -196,7 +216,7 @@ let googleRateSupported = true;
 
 function cacheKey(job) {
   return createHash("sha1")
-    .update([engine, engine === "gemini" ? GEMINI_MODEL : "", job.voice, job.lang, job.rate, job.text].join("\u0000"))
+    .update([job.engine ?? engine, engine === "gemini" ? GEMINI_MODEL : "", job.voice, job.lang, job.rate, job.text].join("\u0000"))
     .digest("hex")
     .slice(0, 16);
 }
@@ -370,6 +390,171 @@ function synthesizeLocal(jobs) {
   if (r.status !== 0) fail("Local speech failed (see the error above).");
 }
 
+const ELEVEN_MODEL = "eleven_flash_v2_5";
+const ELEVEN_PREFERRED = {
+  female: ["Sarah", "Laura", "Alice", "Matilda", "Jessica", "Lily", "Charlotte"],
+  male: ["George", "Daniel", "Brian", "Eric", "Chris", "Liam", "Bill"],
+};
+
+/** Picks a premade ElevenLabs voice (a German-accent one if available) for the gender. */
+async function pickElevenVoice(gender) {
+  if (process.env.ELEVENLABS_VOICE_ID) return process.env.ELEVENLABS_VOICE_ID;
+  try {
+    const res = await fetch("https://api.elevenlabs.io/v2/voices?category=premade&page_size=100", {
+      headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY },
+    });
+    if (res.ok) {
+      const { voices = [] } = await res.json();
+      const ofGender = voices.filter((v) => (v.labels?.gender ?? "").toLowerCase() === gender);
+      const german = ofGender.find((v) => /german/i.test(`${v.labels?.accent ?? ""} ${v.labels?.language ?? ""}`));
+      const preferred = ELEVEN_PREFERRED[gender].map((n) => ofGender.find((v) => v.name.startsWith(n))).find(Boolean);
+      const pick = german ?? preferred ?? ofGender[0] ?? voices[0];
+      if (pick) {
+        console.log(`  ElevenLabs voice: ${pick.name}`);
+        return pick.voice_id;
+      }
+    } else console.log(`  (could not list ElevenLabs voices: ${res.status}; using the default voice)`);
+  } catch {
+    console.log("  (could not list ElevenLabs voices; using the default voice)");
+  }
+  return "JBFqnCBsd6RMkjVDRZzb"; // "George", the voice used in ElevenLabs' own examples
+}
+
+/**
+ * German via ElevenLabs. Stops cleanly (keeping what was made) if the monthly
+ * free credits run out; the next run continues from there.
+ */
+async function synthesizeEleven(jobs) {
+  let chars = 0;
+  let done = 0;
+  let stop = false;
+  const queue = [...jobs];
+  async function worker() {
+    for (let job = queue.shift(); job && !stop; job = queue.shift()) {
+      for (let attempt = 0; ; attempt++) {
+        let res;
+        try {
+          res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${job.voice}?output_format=pcm_24000`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "xi-api-key": process.env.ELEVENLABS_API_KEY },
+            body: JSON.stringify({
+              // Spelled letters ("A, B, C") get full stops so each letter is said clearly on its own.
+              text: job.text.replace(/(?<!\p{L})([A-ZÄÖÜ]),\s*(?=[A-ZÄÖÜ](?!\p{L}))/gu, "$1. "),
+              model_id: ELEVEN_MODEL,
+              language_code: "de",
+              apply_text_normalization: "on",
+              seed: 7,
+              voice_settings: { stability: 0.6, similarity_boost: 0.8, speed: 0.9 },
+            }),
+          });
+        } catch (err) {
+          if (attempt < 6) {
+            await sleep(2000 * 2 ** attempt);
+            continue;
+          }
+          throw err;
+        }
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          writeFileSync(job.out, buf.toString("ascii", 0, 4) === "RIFF" ? buf : wavFromPcm(buf));
+          chars += job.text.length;
+          done++;
+          process.stdout.write(`\r  ElevenLabs: ${done}/${jobs.length}`);
+          break;
+        }
+        const body = await res.text();
+        if (/quota_exceeded|insufficient|credits/i.test(body)) {
+          stop = true;
+          console.log(`\n  ⏸ ElevenLabs credits used up after ${done} German recordings. They renew monthly — run again then; it continues from here.`);
+          break;
+        }
+        if ((res.status === 429 || res.status >= 500) && attempt < 6) {
+          await sleep(2000 * 2 ** attempt);
+          continue;
+        }
+        fail(`ElevenLabs failed (${res.status}) for "${job.text}":\n${body.slice(0, 600)}`);
+      }
+    }
+  }
+  await Promise.all([worker(), worker()]);
+  process.stdout.write("\n");
+  console.log(`  ElevenLabs characters used: ${chars.toLocaleString()}`);
+}
+
+const SARVAM_MODEL = process.env.SARVAM_TTS_MODEL || "bulbul:v4-flash";
+const SARVAM_SPEAKERS = { female: "kavitha_te_narration", male: "tarun_te_narration" };
+
+/**
+ * Telugu via Sarvam AI (paid per character; sign-up credits cover the course),
+ * German via the local Piper voice. If credits run out, what was made so far
+ * is kept and the next run continues.
+ */
+async function synthesizeSarvam(jobs) {
+  const german = jobs.filter((j) => j.lang === "de");
+  const telugu = jobs.filter((j) => j.lang !== "de");
+  if (german.length) {
+    if (GERMAN_ENGINE === "elevenlabs") await synthesizeEleven(german);
+    else synthesizeLocal(german);
+  }
+  let chars = 0;
+  let done = 0;
+  let stop = false;
+  const queue = [...telugu];
+  async function worker() {
+    for (let job = queue.shift(); job && !stop; job = queue.shift()) {
+      for (let attempt = 0; ; attempt++) {
+        let res;
+        try {
+          res = await fetch("https://api.sarvam.ai/text-to-speech", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "api-subscription-key": process.env.SARVAM_API_KEY },
+          body: JSON.stringify({
+            text: job.text,
+            language_code: "te-IN",
+            model: SARVAM_MODEL,
+            speaker: job.voice,
+            pace: 0.95,
+            speech_sample_rate: SAMPLE_RATE,
+            output_audio_codec: "wav",
+          }),
+          });
+        } catch (err) {
+          // dropped connection (e.g. ECONNRESET): wait and retry
+          if (attempt < 6) {
+            await sleep(2000 * 2 ** attempt);
+            continue;
+          }
+          throw err;
+        }
+        if (res.ok) {
+          const { audios } = await res.json();
+          if (!audios?.[0]) fail(`Sarvam returned no audio for "${job.text}".`);
+          const buf = Buffer.from(audios.join(""), "base64");
+          writeFileSync(job.out, buf.toString("ascii", 0, 4) === "RIFF" ? buf : wavFromPcm(buf));
+          chars += job.text.length;
+          done++;
+          process.stdout.write(`\r  Sarvam: ${done}/${telugu.length}`);
+          break;
+        }
+        const body = await res.text();
+        if (res.status === 402 || /insufficient_quota/i.test(body)) {
+          stop = true;
+          console.log(`\n  ⏸ Sarvam credits used up after ${done} recordings. Add credits (or wait) and run again — it continues from here.`);
+          break;
+        }
+        if ((res.status === 429 || res.status >= 500) && attempt < 5) {
+          await sleep(2000 * 2 ** attempt);
+          continue;
+        }
+        fail(`Sarvam TTS failed (${res.status}) for "${job.text}":\n${body.slice(0, 600)}`);
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker()]);
+  process.stdout.write("\n");
+  console.log(`  Sarvam characters used: ${chars.toLocaleString()} (about ₹${((chars * 2) / 1000).toFixed(0)} on bulbul:v4-flash)`);
+}
+
 // PowerShell 7 sees the newer Windows voices; Windows PowerShell 5.1 only the old ones.
 const POWERSHELL = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status === 0 ? "pwsh" : "powershell.exe";
 
@@ -512,14 +697,28 @@ if (!work.length) fail("No lessons with content matched.");
 const windowsInstalled = engine === "windows" ? installedWindowsVoices() : [];
 
 const previous = existsSync(MANIFEST) ? JSON.parse(readFileSync(MANIFEST, "utf8")) : {};
-const out = { engine, voices: previous.engine === engine ? (previous.voices ?? {}) : {} };
+const out = {
+  engine,
+  // Shown in the app as a voice credit (ElevenLabs' free plan requires attribution).
+  credits:
+    engine === "sarvam"
+      ? `Telugu voice: Sarvam AI · German voice: ${GERMAN_ENGINE === "elevenlabs" ? "ElevenLabs" : "Piper (Thorsten)"}`
+      : undefined,
+  voices: previous.engine === engine ? (previous.voices ?? {}) : {},
+};
 
 for (const gender of genders) {
   console.log(`▲ ${engine} · ${gender} voice · ${work.length} lessons`);
   const voiceFor = {};
   for (const lang of ["de", "te"]) {
     voiceFor[lang] =
-      engine === "local"
+      engine === "sarvam"
+        ? lang === "de"
+          ? GERMAN_ENGINE === "elevenlabs"
+            ? await pickElevenVoice(gender)
+            : "piper-thorsten-high"
+          : process.env.SARVAM_TTS_SPEAKER || SARVAM_SPEAKERS[gender]
+        : engine === "local"
         ? { de: "piper-thorsten-high", te: "mms-tts-tel" }[lang]
         : engine === "gemini"
         ? process.env.GEMINI_TTS_VOICE || GEMINI_VOICES[gender]
@@ -537,6 +736,7 @@ for (const gender of genders) {
     for (const step of steps) {
       if (step.type !== "say") continue;
       const job = { lang: step.lang, rate: step.rate, voice: voiceFor[step.lang], text: step.text };
+      if (engine === "sarvam" && step.lang === "de") job.engine = GERMAN_ENGINE ?? "local"; // Piper: reuse local recordings
       job.key = cacheKey(job);
       job.out = join(CACHE_DIR, `${job.key}.wav`);
       step.key = job.key;
@@ -546,7 +746,8 @@ for (const gender of genders) {
   const missing = [...jobs.values()].filter((j) => !existsSync(j.out));
   console.log(`  sentences: ${jobs.size} (${missing.length} new)`);
   if (missing.length) {
-    if (engine === "local") synthesizeLocal(missing);
+    if (engine === "sarvam") await synthesizeSarvam(missing);
+    else if (engine === "local") synthesizeLocal(missing);
     else if (engine === "gemini") await synthesizeGemini(missing);
     else if (engine === "google") await synthesizeGoogle(missing);
     else synthesizeWindows(missing);

@@ -221,6 +221,7 @@ export function LessonList({ moduleId }: { moduleId: string }) {
           voices come from Google once the voice key is added.
         </p>
       )}
+      {AUDIO.credits && withAudio.length > 0 && <p className="text-center text-[10px] text-slate-400">{AUDIO.credits}</p>}
     </div>
   );
 }
